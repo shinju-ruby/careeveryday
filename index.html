@@ -1001,6 +1001,7 @@ body{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/20
     <div class="card peek"><img class="pet right" src="icons/pets/calico.svg" alt="">
       <h2>☁️ 雲端同步</h2>
       <p class="meta" style="margin-top:0" id="syncInfo">還沒設定雲端同步，目前資料只存在這個瀏覽器。</p>
+      <p class="meta hidden" id="syncDiag" style="margin:-4px 0 10px;font-size:12px"></p>
       <div class="row">
         <button class="btn blue hidden" id="syncLogin">用 Google 帳號登入並同步</button>
         <button class="btn white hidden" id="syncLogout">登出</button>
@@ -1059,7 +1060,7 @@ body{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/20
       </details>
     </div>
     <div class="card">
-      <p class="meta" style="margin:0 0 10px">版本：2026-12-11 同步修正版</p>
+      <p class="meta" style="margin:0 0 10px">版本：2026-12-11 同步修正版 2</p>
       <h2>🧹 清空所有資料</h2>
       <button class="btn white" id="wipeBtn" style="color:#E2401C">全部清空</button>
     </div>
@@ -1441,7 +1442,11 @@ const Sync = (() => {
   let memberIds = [], profiles = {}, ownerId = '';
   let spaceId = null, members = 0, uRef = null, sRef = null, unsubS = null, lastU = '', lastS = '', seenU = '', seenS = '', baseS = '', acts = [];
   function detach(){ if(unsub){ unsub(); unsub = null; } if(unsubS){ unsubS(); unsubS = null; } ref = uRef = sRef = null; ready = false; spaceId = null; members = 0; renderFamily(); }
-  const okBadge = () => badge(spaceId ? '👨‍👩‍👧 已同步' : '☁️ 已同步');
+  let lastSync = 0;
+  const diag = () => { const el = $('#syncDiag'); if(!el) return; el.classList.toggle('hidden', !user);
+    const d = lastSync ? new Date(lastSync) : null, evN = (db.events||[]).length;
+    el.textContent = `🔎 ${spaceId ? '家庭空間 ' + spaceId.slice(0,4) + '…' : '沒有在家庭空間'}・行程 ${evN} 筆・最後同步 ${d ? (d.getMonth()+1) + '/' + d.getDate() + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) : '還沒'}`; };
+  const okBadge = () => { lastSync = Date.now(); diag(); badge(spaceId ? '👨‍👩‍👧 已同步' : '☁️ 已同步'); };
   async function attach(sid, mergeLocal){
     detach(); spaceId = sid; uRef = ref = userRef(); sRef = sid ? spaceRef(sid) : null;
     const us = await uRef.get(), ud = us.exists ? us.data() : {};
