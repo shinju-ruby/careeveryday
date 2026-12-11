@@ -1059,7 +1059,7 @@ body{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/20
       </details>
     </div>
     <div class="card">
-      <p class="meta" style="margin:0 0 10px">版本：2026-11-25 記帳明細版 2</p>
+      <p class="meta" style="margin:0 0 10px">版本：2026-12-11 同步修正版</p>
       <h2>🧹 清空所有資料</h2>
       <button class="btn white" id="wipeBtn" style="color:#E2401C">全部清空</button>
     </div>
@@ -1380,6 +1380,56 @@ const Sync = (() => {
   const SHARED = ['events','todos','tags','anniv','money','shop','shopFreq','trips'];
   const pick = (o, keys) => { const r = {}; keys.forEach(k => { if(o[k] !== undefined) r[k] = o[k]; }); return r; };
   const omit = (o, keys) => { const r = Object.assign({}, o); keys.forEach(k => delete r[k]); return r; };
+  function mergeArr(base, mine, theirs, key){
+    key = key || 'id'; const B = new Map((base||[]).map(x => [x[key], x])), M = new Map((mine||[]).map(x => [x[key], x]));
+    const out = (theirs||[]).filter(x => !(B.has(x[key]) && !M.has(x[key])))   // 我刪掉的
+      .map(x => { const m = M.get(x[key]), b = B.get(x[key]); return m && (!b || JSON.stringify(m) !== JSON.stringify(b)) ? m : x; });
+    const have = new Set(out.map(x => x[key]));
+    (mine||[]).forEach(x => { if(!B.has(x[key]) && !have.has(x[key])) out.push(x); });   // 我新增的
+    return out;
+  }
+  function mergeObj(base, mine, theirs, f){
+    const out = Object.assign({}, theirs||{}); base = base||{}; mine = mine||{};
+    new Set(Object.keys(base).concat(Object.keys(mine))).forEach(k => {
+      if(f){ const r = f(base[k], mine[k], (theirs||{})[k]); if(r && (!Array.isArray(r) || r.length)) out[k] = r; else delete out[k]; return; }
+      if(!(k in mine)) delete out[k]; else if(JSON.stringify(mine[k]) !== JSON.stringify(base[k])) out[k] = mine[k];
+    });
+    return out;
+  }
+  function merge3(base, mine, theirs){
+    const o = Object.assign({}, theirs);
+    ['events','todos','anniv','shop','trips'].forEach(k => { o[k] = mergeArr(base[k], mine[k], theirs[k]); });
+    o.tags = mergeArr(base.tags, mine.tags, theirs.tags, 'name');
+    o.money = mergeObj(base.money, mine.money, theirs.money, (b, m, t) => mergeArr(b||[], m||[], t||[]));
+    o.shopFreq = mergeObj(base.shopFreq, mine.shopFreq, theirs.shopFreq);
+    return o;
+  }
+  // 收到雲端的共用資料：如果這台還有沒傳上去的修改，先合併再顯示
+  function gotShared(json){
+    const theirs = pick(makeDb(JSON.parse(json)), SHARED), mineJ = JSON.stringify(pick(db, SHARED));
+    let next = theirs;
+    if(baseS && mineJ !== baseS){ try{ next = merge3(JSON.parse(baseS), JSON.parse(mineJ), theirs); }catch(e){ next = theirs; } }
+    seenS = json; baseS = json; lastS = json;
+    applyRemote(Object.assign({}, omit(db, SHARED), next));
+    if(JSON.stringify(pick(db, SHARED)) !== json) push();
+  }
+  // 從背景回來／重新連上網路：直接跟雲端要最新的
+  let refreshing = false;
+  async function refresh(){
+    if(!ready || !uRef || refreshing || !navigator.onLine) return; refreshing = true;
+    try{
+      const fs = firebase.firestore(); await fs.disableNetwork(); await fs.enableNetwork();   // 讓監聽重新連線（iPhone 放在背景後常會斷）
+      if(sRef){ const sn = await sRef.get({source:'server'}); const d = sn.data();
+        if(d && d.json && d.json !== seenS && d.json !== lastS) gotShared(d.json); }
+      const un = await uRef.get({source:'server'}); const ud = un.data();
+      if(ud && ud.json && ud.json !== seenU && ud.json !== lastU && ud.device !== DEVICE){ seenU = lastU = ud.json; const nu = JSON.parse(ud.json); applyRemote(spaceId ? Object.assign({}, makeDb(nu), pick(db, SHARED)) : nu); }
+      okBadge();
+    }catch(e){ console.warn('refresh', e); }
+    refreshing = false;
+  }
+  document.addEventListener('visibilitychange', () => { if(!document.hidden) refresh(); });
+  window.addEventListener('online', refresh);
+  window.addEventListener('pageshow', e => { if(e.persisted) refresh(); });
   function applyRemote(data){
     db = makeDb(data); fixTags();
     try{ localStorage.setItem(KEY, JSON.stringify(db)); }catch(e){}
@@ -1428,8 +1478,7 @@ const Sync = (() => {
       members = (d.members||[]).length; memberIds = d.members||[]; profiles = d.profiles||{}; ownerId = d.owner||''; renderFamily();
       if(!sn.metadata.hasPendingWrites && d.activity){ acts = parseActs(d.activity); gotActs(true); }
       if(!d.json || d.device === DEVICE || sn.metadata.hasPendingWrites || d.json === seenS || d.json === lastS) return;
-      seenS = d.json; lastS = d.json; baseS = d.json;
-      applyRemote(Object.assign({}, omit(db, SHARED), pick(makeDb(JSON.parse(d.json)), SHARED))); okBadge();
+      gotShared(d.json); okBadge();
     }, e => { console.warn(e); if(e && e.code === 'permission-denied') kicked(); else badge('⚠️ 同步失敗'); });
     renderFamily();
   }
@@ -1507,7 +1556,16 @@ const Sync = (() => {
       if(sRef){ const sj = JSON.stringify(pick(db, SHARED)); if(force || sj !== lastS){ lastS = sj; const upd = {json:sj, device:DEVICE, updatedAt:ts};
         if(!force && baseS && sj !== baseS){ let items = []; try{ items = diffShared(JSON.parse(baseS), JSON.parse(sj)); }catch(e){}
           if(items.length){ acts = acts.concat({t:Date.now(), uid:user.uid, by:(Sync.name() || '家人').slice(0,20), items:items.slice(0,6).concat(items.length > 6 ? [`…還有 ${items.length-6} 項`] : [])}).slice(-40); upd.activity = JSON.stringify(acts); } }
-        baseS = sj; jobs.push(sRef.set(upd, {merge:true})); } }
+        const base = baseS; baseS = sj;
+        jobs.push(firebase.firestore().runTransaction(async t => {
+          const sn = await t.get(sRef), cur = sn.exists ? sn.data().json : '';
+          if(cur && base && cur !== base && cur !== sj){   // 別台在這之間改過
+            const merged = JSON.stringify(merge3(JSON.parse(base), JSON.parse(sj), pick(makeDb(JSON.parse(cur)), SHARED)));
+            upd.json = merged;
+          }
+          t.set(sRef, upd, {merge:true}); return upd.json;
+        }).then(fin => { if(fin !== sj){ seenS = lastS = baseS = fin; applyRemote(Object.assign({}, omit(db, SHARED), pick(makeDb(JSON.parse(fin)), SHARED))); } })
+          .catch(e => { console.warn('tx', e); return sRef.set(upd, {merge:true}); })); } }
       if(!jobs.length) return;
       badge('☁️ 同步中…');
       Promise.all(jobs).then(okBadge).catch(e => { badge('⚠️ 同步失敗'); console.warn(e); });
