@@ -4,6 +4,7 @@
  *   1. 每天晚上「明天預告」（時間跟 App 設定頁一樣，預設 21:00）
  *   2. 週日晚上「下週預告」
  *   （行程、待辦的個別提醒預設不寄，要的話到 App 設定頁勾選）
+ *   3. 把代辦和行程備份一份到你的雲端硬碟（갓생살자_代辦與行程.json），有變動才更新
  * 安裝步驟請看「安裝說明.md」。裝好後只要執行一次 setup。
  */
 const PROJECT_ID = 'careeveryday-c49fc';
@@ -69,6 +70,7 @@ function tick(){
   }
   if(changed) props.setProperty('sent', JSON.stringify(sent.slice(-300)));
   familyActivity_(props);
+  try{ exportToDrive_(db, false); }catch(e){ console.log('備份到雲端硬碟失敗：' + e.message); }   // 出錯也不影響提醒
 }
 
 // ===== 家人動態：家人新增或修改共用資料時，推播給其他人 =====
@@ -122,6 +124,74 @@ function loadDb(){
   DB = d; return d;
 }
 function myEmail_(){ return Session.getEffectiveUser().getEmail(); }
+
+// ===== 備份到雲端硬碟：代辦和行程（給 Claude 讀，用來做每天的晨間簡報） =====
+// 每 10 分鐘跟著 tick 檢查一次，有變動才更新同一個檔案。
+// 只用「這個程式自己建立的檔案」權限（drive.file），看不到你雲端硬碟裡的其他檔案；檔案只有你自己看得到。
+const DRIVE_FILE_NAME = '갓생살자_代辦與行程.json';
+const DRIVE_DAYS = 60;   // 行程往後列幾天
+
+function exportNow(){   // 第一次授權、或想馬上更新時，手動執行這個
+  const db = loadDb(); DB = db;
+  const r = exportToDrive_(db, true);
+  Logger.log(r.changed ? '✅ 已存到雲端硬碟：' + DRIVE_FILE_NAME + '\nhttps://drive.google.com/file/d/' + r.id + '/view' : '資料沒有變動，不用更新');
+}
+
+function driveSnapshot_(db){
+  const t = todayT(), fmtTs = ms => ms ? Utilities.formatDate(new Date(ms), TZ, 'yyyy-MM-dd HH:mm') : '';
+  const todo = x => ({title: x.title, tag: x.tag || '', pri: x.pri || 'mid', start: x.start || '', due: x.due || '', late: !!isLate(x),
+    remindAt: x.remindAt || '', progress: progress(x), steps: x.steps.map(s => ({title: s.title, done: !!s.done})),
+    note: x.note || '', created: fmtTs(x.createdAt)});
+  const open = db.todos.filter(x => !x.done).sort(tdSort).map(todo);
+  const since = Date.now() - 14 * 864e5;
+  const doneRecent = db.todos.filter(x => x.done && x.doneAt && x.doneAt >= since).sort((a,b) => b.doneAt - a.doneAt)
+    .map(x => ({title: x.title, tag: x.tag || '', due: x.due || '', doneAt: fmtTs(x.doneAt)}));
+  const schedule = [], end = addD(t, DRIVE_DAYS);
+  for(let d = t; d <= end; d = addD(d, 1)){
+    const evs = eventsOn(d), hs = holidaysOn(d);
+    if(!evs.length && !hs.length) continue;
+    schedule.push({date: d, weekday: WD[wday(d)], holidays: hs, events: evs.map(e => ({time: evT_(e), title: e.title, note: e.note || '', tag: e.tag || '', repeat: e.repeat || ''}))});
+  }
+  const later = db.events.filter(e => !e.repeat && e.date > end).sort((a,b) => a.date.localeCompare(b.date) || evSort(a,b)).slice(0, 50)
+    .map(e => ({date: e.date, weekday: WD[wday(e.date)], time: evT_(e), title: e.title, note: e.note || ''}));
+  return {
+    about: '갓생 살자! 的代辦與行程，由提醒程式自動產生（每 10 分鐘檢查，有變動才更新）。時間都是台灣時間。',
+    today: t,
+    todos: open,
+    doneLast14Days: doneRecent,
+    schedule: schedule,
+    laterEvents: later
+  };
+}
+
+function exportToDrive_(db, force){
+  const snap = driveSnapshot_(db), body = JSON.stringify(snap);
+  const props = PropertiesService.getScriptProperties();
+  const hash = Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, body, Utilities.Charset.UTF_8));
+  let id = props.getProperty('driveFileId');
+  if(!force && id && props.getProperty('driveHash') === hash) return {changed: false, id: id};
+  const out = JSON.stringify(Object.assign({updatedAt: Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm')}, snap), null, 1);
+  const auth = {Authorization: 'Bearer ' + ScriptApp.getOAuthToken()};
+  let r = null;
+  if(id){   // 更新同一個檔案；被刪掉或丟進垃圾桶就重新建一個
+    r = UrlFetchApp.fetch('https://www.googleapis.com/upload/drive/v3/files/' + id + '?uploadType=media&fields=id,trashed',
+      {method: 'patch', contentType: 'application/json; charset=utf-8', payload: out, headers: auth, muteHttpExceptions: true});
+    if(r.getResponseCode() !== 200 || JSON.parse(r.getContentText()).trashed) id = null;
+  }
+  if(!id){
+    const b = 'gs' + Date.now();
+    const meta = {name: DRIVE_FILE_NAME, mimeType: 'application/json', description: '갓생 살자! 代辦與行程（自動更新，請不要手動修改）'};
+    const multipart = '--' + b + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' + JSON.stringify(meta)
+      + '\r\n--' + b + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' + out + '\r\n--' + b + '--';
+    r = UrlFetchApp.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
+      {method: 'post', contentType: 'multipart/related; boundary=' + b, payload: Utilities.newBlob(multipart).getBytes(), headers: auth, muteHttpExceptions: true});
+    if(r.getResponseCode() !== 200) throw new Error('存到雲端硬碟失敗（' + r.getResponseCode() + '）：' + r.getContentText().slice(0, 300));
+    id = JSON.parse(r.getContentText()).id;
+    props.setProperty('driveFileId', id);
+  }
+  props.setProperty('driveHash', hash);
+  return {changed: true, id: id};
+}
 
 // ===== 手機通知 =====
 function sendPush_(title, body){ return pushTo_(PUSH_TOKENS, title, body); }
